@@ -181,7 +181,17 @@ jobs:
       - name: Build .deb package
         run: |
           cd main
-          sed -i '' "s/^TARGET.*$/TARGET := iphone:clang:${{ steps.ios_sdk.outputs.version }}:${{ inputs.target_version || '15.0' }}/" Makefile
+          SDK="${{ steps.ios_sdk.outputs.version }}"
+          MIN="${{ inputs.target_version || '15.0' }}"
+          # Every project Makefile pins its own TARGET; upstream asks for an SDK
+          # that this runner may not have (theos stopped at 16.5, Xcode 26.x here
+          # ships 26.2), so rewrite all of them, subprojects included.
+          find . -name Makefile -not -path './.git/*' | while read -r f; do
+            grep -q '^TARGET.*iphone:clang' "$f" || continue
+            sed -i '' "s/^TARGET.*$/TARGET := iphone:clang:${SDK}:${MIN}/" "$f"
+          done
+          echo "--- resolved TARGETs ---"
+          find . -name Makefile -not -path './.git/*' -exec grep -Hn '^TARGET' {} + || true
           ./build.sh --rootless
         env:
           THEOS: ${{ github.workspace }}/theos
