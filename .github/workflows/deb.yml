@@ -1,14 +1,18 @@
 name: Build DEB
 
-# Builds only the tweak .deb packages (rootless + rootful).
-# No IPA download, no cyan, no rebranding — the ffmpeg stack is still built
-# because the tweak links its static libraries.
+# Builds only the rootless tweak .deb (iphoneos-arm64, installs into /var/jb).
+# No IPA download, no cyan, no rebranding.
+#
+# Everything runs in ONE job on purpose: macOS arm64 hosted runners are
+# capacity constrained, and every extra job is another independent wait for a
+# runner (GitHub cancels a job that is not acquired within ~15 minutes).
+# One job = one queue slot; the ffmpeg stack comes from the cache.
 
 on:
   workflow_dispatch:
     inputs:
       sdk_version:
-        description: "iOS SDK Version (auto = newest theos or Xcode iOS 26 SDK)"
+        description: "iOS SDK version (auto = Xcode's iOS 26 SDK, else newest theos)"
         default: "auto"
         required: true
         type: string
@@ -22,15 +26,6 @@ on:
         default: "15.0"
         required: true
         type: string
-      variants:
-        description: "Which .deb to build"
-        default: "both"
-        required: true
-        type: choice
-        options:
-          - both
-          - rootless
-          - rootfull
       commit_id:
         description: "(Optional) Commit ID to build at"
         default: ""
@@ -45,57 +40,12 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  ffmpeg:
-    name: Build ffmpeg Stack
-    runs-on: macos-latest
-    outputs:
-      cache-key: ${{ steps.ffmpeg-key.outputs.key }}
-
-    steps:
-      - name: Checkout Main
-        uses: actions/checkout@v4
-        with:
-          path: main
-          ref: ${{ github.event.inputs.commit_id || github.ref }}
-          submodules: recursive
-          fetch-depth: 0
-
-      - name: Compute ffmpeg Cache Key
-        id: ffmpeg-key
-        # Deliberately independent of the selected Xcode: the static libraries
-        # are cross-compiled for a fixed deployment target, so a toolchain bump
-        # must not throw away a 20 minute build.
-        run: |
-          echo "key=ffmpeg-v2-$(git -C main rev-parse --short HEAD:deps/ffmpeg-kit-next/upstream)-${{ hashFiles('main/deps/ffmpeg-kit-next/build-ffmpeg.sh') }}" >> "$GITHUB_OUTPUT"
-
-      - name: ffmpeg Stack Caching
-        id: cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            ffmpeg-build
-            main/deps/ffmpeg-kit-next/build
-          key: ${{ steps.ffmpeg-key.outputs.key }}
-          restore-keys: |
-            ffmpeg-v2-
-            ffmpeg-stack-
-
-      - name: Build ffmpeg Stack
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: main/deps/ffmpeg-kit-next/build-ffmpeg.sh
-        env:
-          BUILD_DIR: ${{ github.workspace }}/ffmpeg-build
-
   build:
-    name: Build ${{ matrix.deploy_format }} deb
+    name: Build DEB
     runs-on: macos-latest
-    needs: ffmpeg
+    timeout-minutes: 120
     permissions:
       contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        deploy_format: ${{ fromJSON(inputs.variants == 'both' && '["rootless","rootfull"]' || inputs.variants == 'rootless' && '["rootless"]' || '["rootfull"]') }}
 
     steps:
       - name: Checkout Main
@@ -110,8 +60,7 @@ jobs:
         run: brew install make dpkg ldid
 
       - name: Add GNU Make to PATH
-        run: |
-          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+        run: echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
 
       - name: Download Theos
         uses: actions/checkout@v4
@@ -121,57 +70,51 @@ jobs:
           path: theos
           submodules: recursive
 
+      # ------------------------------------------------------------------ SDK
       - name: iOS SDK Caching
-        id: SDK
+        id: sdk_cache
         uses: actions/cache@v4
         env:
-          cache-name: iOS-${{ inputs.sdk_version || 'auto' }}-${{ inputs.xcode_version || '26.2' }}-SDK
+          cache-name: iOS-${{ inputs.sdk_version || 'auto' }}-${{ inputs.xcode_version || '26.2' }}-SDK-v3
         with:
           path: |
             theos/sdks/
             ios-sdk/
           key: ${{ env.cache-name }}
-          restore-keys: ${{ env.cache-name }}
 
       - name: Prepare iOS SDK
         id: ios_sdk
         run: |
           SDK_REQ="${{ inputs.sdk_version || 'auto' }}"
           XCODE_VER="${{ inputs.xcode_version || '26.2' }}"
-          mkdir -p "$THEOS/sdks" ios-sdk
+          mkdir -p "$THEOS/sdks"
 
           from_xcode() {
             local ver="$1" app="/Applications/Xcode_$1.app"
-            [ -d "$app" ] || { echo "Xcode $ver not present"; return 1; }
+            [ -d "$app" ] || { echo "  Xcode $ver not present"; return 1; }
             local sdk="$app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk"
-            [ -d "$sdk" ] || { echo "no iPhoneOS SDK in $app"; return 1; }
+            [ -d "$sdk" ] || { echo "  no iPhoneOS SDK in $app"; return 1; }
             local name
             name="$(/usr/libexec/PlistBuddy -c 'Print :Version' "$sdk/SDKSettings.plist" 2>/dev/null || echo "$ver")"
-            d="$THEOS/sdks/iPhoneOS${name}.sdk"
-            [ -d "$d" ] || cp -R "$sdk" "$d"
-            echo "from Xcode $ver: iPhoneOS${name}.sdk"
+            [ -d "$THEOS/sdks/iPhoneOS${name}.sdk" ] || cp -R "$sdk" "$THEOS/sdks/iPhoneOS${name}.sdk"
+            echo "  from Xcode $ver -> iPhoneOS${name}.sdk"
           }
 
           from_theos() {
-            local want="$1"
-            local d="$THEOS/sdks/iPhoneOS${want}.sdk"
-            [ -d "$d" ] && { echo "already have $d"; return 0; }
+            local want="$1" d="$THEOS/sdks/iPhoneOS${want}.sdk"
+            [ -d "$d" ] && { echo "  already have $d"; return 0; }
             rm -rf sdks
             git clone -n --depth=1 --filter=tree:0 https://github.com/theos/sdks/
             ( cd sdks && git sparse-checkout set --no-cone "iPhoneOS${want}.sdk" && git checkout )
-            if [ -d "sdks/iPhoneOS${want}.sdk" ]; then
-              mv "sdks/iPhoneOS${want}.sdk" "$THEOS/sdks/"
-              echo "from theos: iPhoneOS${want}.sdk"
-              return 0
-            fi
-            echo "theos/sdks has no iPhoneOS${want}.sdk"
-            return 1
+            [ -d "sdks/iPhoneOS${want}.sdk" ] || { echo "  theos/sdks has no ${want}"; return 1; }
+            mv "sdks/iPhoneOS${want}.sdk" "$THEOS/sdks/"
+            echo "  from theos -> iPhoneOS${want}.sdk"
           }
 
-          # Picks what actually exists, falling back to anything usable.
+          echo "Resolving iOS SDK (requested: $SDK_REQ)"
           if [ "$SDK_REQ" = "auto" ]; then
             from_xcode "$XCODE_VER" || from_xcode 26.3 || from_xcode 26.1 || \
-              from_theos 16.5 || true
+              from_xcode 26.0.1 || from_theos 16.5 || true
           else
             from_theos "$SDK_REQ" || from_xcode "$XCODE_VER" || true
           fi
@@ -186,9 +129,8 @@ jobs:
 
       - name: Point Xcode at the matching toolchain
         run: |
-          REQUIRE=26
           NUM="${{ steps.ios_sdk.outputs.version }}"
-          if [ "${NUM%%.*}" -ge "$REQUIRE" ]; then
+          if [ "${NUM%%.*}" -ge 26 ]; then
             for v in "${{ inputs.xcode_version || '26.2' }}" 26.3 26.1 26.0.1; do
               if [ -d "/Applications/Xcode_$v.app" ]; then
                 sudo xcode-select --switch "/Applications/Xcode_$v.app"
@@ -209,19 +151,38 @@ jobs:
           echo "commit=$(git -C main rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
           echo "$TWEAK_NAME $TWEAK_VERSION"
 
+      # --------------------------------------------------------------- ffmpeg
+      - name: Compute ffmpeg Cache Key
+        id: ffmpeg_key
+        # Keyed on sources only: the static libraries are cross-compiled for a
+        # fixed deployment target, so a toolchain bump must not discard them.
+        run: |
+          echo "key=ffmpeg-v2-$(git -C main rev-parse --short HEAD:deps/ffmpeg-kit-next/upstream)-${{ hashFiles('main/deps/ffmpeg-kit-next/build-ffmpeg.sh') }}" >> "$GITHUB_OUTPUT"
+
       - name: ffmpeg Stack Caching
+        id: ffmpeg_cache
         uses: actions/cache@v4
         with:
           path: |
             ffmpeg-build
             main/deps/ffmpeg-kit-next/build
-          key: ${{ needs.ffmpeg.outputs.cache-key }}
+          key: ${{ steps.ffmpeg_key.outputs.key }}
+          restore-keys: |
+            ffmpeg-v2-
+            ffmpeg-stack-
 
-      - name: Build Package
+      - name: Build ffmpeg Stack
+        if: steps.ffmpeg_cache.outputs.cache-hit != 'true'
+        run: main/deps/ffmpeg-kit-next/build-ffmpeg.sh
+        env:
+          BUILD_DIR: ${{ github.workspace }}/ffmpeg-build
+
+      # ---------------------------------------------------------------- debs
+      - name: Build .deb package
         run: |
           cd main
           sed -i '' "s/^TARGET.*$/TARGET := iphone:clang:${{ steps.ios_sdk.outputs.version }}:${{ inputs.target_version || '15.0' }}/" Makefile
-          ./build.sh --${{ matrix.deploy_format }}
+          ./build.sh --rootless
         env:
           THEOS: ${{ github.workspace }}/theos
           BUILD_DIR: ${{ github.workspace }}/ffmpeg-build
@@ -233,7 +194,7 @@ jobs:
           for f in main/packages/*.deb; do
             [ -e "$f" ] || continue
             found=1
-            # com.nfb.tweak_7.3.1_iphoneos-arm64.deb -> NeoFreeBird_7.3.1_iphoneos-arm64_abc1234.deb
+            # com.nfb.tweak_7.4.0_iphoneos-arm64.deb -> NeoFreeBird_7.4.0_iphoneos-arm64_<sha>.deb
             arch=$(basename "$f" .deb); arch=${arch##*_}
             cp "$f" "dist/${{ steps.tweak_info.outputs.name }}_${{ steps.tweak_info.outputs.version }}_${arch}_${{ steps.tweak_info.outputs.commit }}.deb"
           done
@@ -243,7 +204,7 @@ jobs:
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.tweak_info.outputs.name }}_${{ steps.tweak_info.outputs.version }}_${{ matrix.deploy_format }}
+          name: ${{ steps.tweak_info.outputs.name }}_${{ steps.tweak_info.outputs.version }}
           path: dist/*.deb
           if-no-files-found: error
 
