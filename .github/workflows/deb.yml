@@ -62,8 +62,11 @@ jobs:
 
       - name: Compute ffmpeg Cache Key
         id: ffmpeg-key
+        # Deliberately independent of the selected Xcode: the static libraries
+        # are cross-compiled for a fixed deployment target, so a toolchain bump
+        # must not throw away a 20 minute build.
         run: |
-          echo "key=ffmpeg-stack-sdk$(xcrun --sdk iphoneos --show-sdk-version)-$(git -C main rev-parse --short HEAD:deps/ffmpeg-kit-next/upstream)-${{ hashFiles('main/deps/ffmpeg-kit-next/build-ffmpeg.sh') }}" >> "$GITHUB_OUTPUT"
+          echo "key=ffmpeg-v2-$(git -C main rev-parse --short HEAD:deps/ffmpeg-kit-next/upstream)-${{ hashFiles('main/deps/ffmpeg-kit-next/build-ffmpeg.sh') }}" >> "$GITHUB_OUTPUT"
 
       - name: ffmpeg Stack Caching
         id: cache
@@ -73,6 +76,9 @@ jobs:
             ffmpeg-build
             main/deps/ffmpeg-kit-next/build
           key: ${{ steps.ffmpeg-key.outputs.key }}
+          restore-keys: |
+            ffmpeg-v2-
+            ffmpeg-stack-
 
       - name: Build ffmpeg Stack
         if: steps.cache.outputs.cache-hit != 'true'
