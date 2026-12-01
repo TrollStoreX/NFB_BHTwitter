@@ -18,7 +18,7 @@ on:
         type: string
       xcode_version:
         description: "Xcode version to take the iOS 26 SDK from"
-        default: "26.2"
+        default: "26.5"
         required: false
         type: string
       target_version:
@@ -42,7 +42,7 @@ concurrency:
 jobs:
   build:
     name: Build DEB
-    runs-on: macos-latest
+    runs-on: macos-26
     timeout-minutes: 120
     permissions:
       contents: write
@@ -75,7 +75,7 @@ jobs:
         id: sdk_cache
         uses: actions/cache@v4
         env:
-          cache-name: iOS-${{ inputs.sdk_version || 'auto' }}-${{ inputs.xcode_version || '26.2' }}-SDK-v3
+          cache-name: iOS-${{ inputs.sdk_version || 'auto' }}-${{ inputs.xcode_version || '26.5' }}-SDK-v3
         with:
           path: |
             theos/sdks/
@@ -86,7 +86,7 @@ jobs:
         id: ios_sdk
         run: |
           SDK_REQ="${{ inputs.sdk_version || 'auto' }}"
-          XCODE_VER="${{ inputs.xcode_version || '26.2' }}"
+          XCODE_VER="${{ inputs.xcode_version || '26.5' }}"
           mkdir -p "$THEOS/sdks"
 
           from_xcode() {
@@ -131,7 +131,7 @@ jobs:
         run: |
           NUM="${{ steps.ios_sdk.outputs.version }}"
           if [ "${NUM%%.*}" -ge 26 ]; then
-            for v in "${{ inputs.xcode_version || '26.2' }}" 26.3 26.1 26.0.1; do
+            for v in "${{ inputs.xcode_version || '26.5' }}" 26.6 26.4.1 26.3 26.1 26.0.1; do
               if [ -d "/Applications/Xcode_$v.app" ]; then
                 sudo xcode-select --switch "/Applications/Xcode_$v.app"
                 echo "xcode-select -> Xcode_$v.app"
@@ -183,9 +183,9 @@ jobs:
           cd main
           SDK="${{ steps.ios_sdk.outputs.version }}"
           MIN="${{ inputs.target_version || '15.0' }}"
-          # Every project Makefile pins its own TARGET; upstream asks for an SDK
-          # that this runner may not have (theos stopped at 16.5, Xcode 26.x here
-          # ships 26.2), so rewrite all of them, subprojects included.
+          # Every Theos project pins its own TARGET (the main tweak and
+          # deps/flex), and upstream may ask for an SDK this runner lacks.
+          # Guard: rewrite them all to the SDK actually prepared above.
           find . -name Makefile -not -path './.git/*' | while read -r f; do
             grep -q '^TARGET.*iphone:clang' "$f" || continue
             sed -i '' "s/^TARGET.*$/TARGET := iphone:clang:${SDK}:${MIN}/" "$f"
