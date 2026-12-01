@@ -8,9 +8,14 @@ on:
   workflow_dispatch:
     inputs:
       sdk_version:
-        description: "iOS SDK Version"
-        default: "16.5"
+        description: "iOS SDK Version (auto = newest theos or Xcode iOS 26 SDK)"
+        default: "auto"
         required: true
+        type: string
+      xcode_version:
+        description: "Xcode version to take the iOS 26 SDK from"
+        default: "26.2"
+        required: false
         type: string
       target_version:
         description: "Minimum iOS Version"
@@ -114,22 +119,79 @@ jobs:
         id: SDK
         uses: actions/cache@v4
         env:
-          cache-name: iOS-${{ inputs.sdk_version || '16.5' }}-SDK
+          cache-name: iOS-${{ inputs.sdk_version || 'auto' }}-${{ inputs.xcode_version || '26.2' }}-SDK
         with:
-          path: theos/sdks/
+          path: |
+            theos/sdks/
+            ios-sdk/
           key: ${{ env.cache-name }}
           restore-keys: ${{ env.cache-name }}
 
-      - name: Download iOS SDK
-        if: steps.SDK.outputs.cache-hit != 'true'
+      - name: Prepare iOS SDK
+        id: sdk
         run: |
-          git clone -n --depth=1 --filter=tree:0 https://github.com/theos/sdks/
-          cd sdks
-          git sparse-checkout set --no-cone iPhoneOS${{ inputs.sdk_version || '16.5' }}.sdk
-          git checkout
-          mv ./*.sdk "${THEOS}/sdks"
+          SDK_REQ="${{ inputs.sdk_version || 'auto' }}"
+          XCODE_VER="${{ inputs.xcode_version || '26.2' }}"
+          mkdir -p "$THEOS/sdks" ios-sdk
+
+          from_xcode() {
+            local ver="$1" app="/Applications/Xcode_$1.app"
+            [ -d "$app" ] || { echo "Xcode $ver not present"; return 1; }
+            local sdk="$app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk"
+            [ -d "$sdk" ] || { echo "no iPhoneOS SDK in $app"; return 1; }
+            local name
+            name="$(/usr/libexec/PlistBuddy -c 'Print :Version' "$sdk/SDKSettings.plist" 2>/dev/null || echo "$ver")"
+            d="$THEOS/sdks/iPhoneOS${name}.sdk"
+            [ -d "$d" ] || cp -R "$sdk" "$d"
+            echo "from Xcode $ver: iPhoneOS${name}.sdk"
+          }
+
+          from_theos() {
+            local want="$1"
+            local d="$THEOS/sdks/iPhoneOS${want}.sdk"
+            [ -d "$d" ] && { echo "already have $d"; return 0; }
+            rm -rf sdks
+            git clone -n --depth=1 --filter=tree:0 https://github.com/theos/sdks/
+            ( cd sdks && git sparse-checkout set --no-cone "iPhoneOS${want}.sdk" && git checkout )
+            if [ -d "sdks/iPhoneOS${want}.sdk" ]; then
+              mv "sdks/iPhoneOS${want}.sdk" "$THEOS/sdks/"
+              echo "from theos: iPhoneOS${want}.sdk"
+              return 0
+            fi
+            echo "theos/sdks has no iPhoneOS${want}.sdk"
+            return 1
+          }
+
+          # Picks what actually exists, falling back to anything usable.
+          if [ "$SDK_REQ" = "auto" ]; then
+            from_xcode "$XCODE_VER" || from_xcode 26.3 || from_xcode 26.1 || \
+              from_theos 16.5 || true
+          else
+            from_theos "$SDK_REQ" || from_xcode "$XCODE_VER" || true
+          fi
+
+          PICK=$(ls -d "$THEOS"/sdks/iPhoneOS*.sdk 2>/dev/null | sort -V | tail -1)
+          [ -n "$PICK" ] || { echo "No iOS SDK available" >&2; exit 1; }
+          NUM=$(basename "$PICK" | sed 's/^iPhoneOS//; s/\.sdk$//')
+          echo "Using $(basename "$PICK")"
+          echo "version=${NUM}" >> "$GITHUB_OUTPUT"
         env:
           THEOS: ${{ github.workspace }}/theos
+
+      - name: Point Xcode at the matching toolchain
+        run: |
+          REQUIRE=26
+          NUM="${{ steps.sdk.outputs.version }}"
+          if [ "${NUM%%.*}" -ge "$REQUIRE" ]; then
+            for v in "${{ inputs.xcode_version || '26.2' }}" 26.3 26.1 26.0.1; do
+              if [ -d "/Applications/Xcode_$v.app" ]; then
+                sudo xcode-select --switch "/Applications/Xcode_$v.app"
+                echo "xcode-select -> Xcode_$v.app"
+                break
+              fi
+            done
+          fi
+          xcodebuild -version || true
 
       - name: Get Tweak Info
         id: tweak_info
@@ -152,7 +214,7 @@ jobs:
       - name: Build Package
         run: |
           cd main
-          sed -i '' "s/^TARGET.*$/TARGET := iphone:clang:${{ inputs.sdk_version || '16.5' }}:${{ inputs.target_version || '15.0' }}/" Makefile
+          sed -i '' "s/^TARGET.*$/TARGET := iphone:clang:${{ steps.sdk.outputs.version }}:${{ inputs.target_version || '15.0' }}/" Makefile
           ./build.sh --${{ matrix.deploy_format }}
         env:
           THEOS: ${{ github.workspace }}/theos
