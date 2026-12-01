@@ -128,7 +128,7 @@ jobs:
           restore-keys: ${{ env.cache-name }}
 
       - name: Prepare iOS SDK
-        id: sdk
+        id: ios_sdk
         run: |
           SDK_REQ="${{ inputs.sdk_version || 'auto' }}"
           XCODE_VER="${{ inputs.xcode_version || '26.2' }}"
@@ -181,7 +181,7 @@ jobs:
       - name: Point Xcode at the matching toolchain
         run: |
           REQUIRE=26
-          NUM="${{ steps.sdk.outputs.version }}"
+          NUM="${{ steps.ios_sdk.outputs.version }}"
           if [ "${NUM%%.*}" -ge "$REQUIRE" ]; then
             for v in "${{ inputs.xcode_version || '26.2' }}" 26.3 26.1 26.0.1; do
               if [ -d "/Applications/Xcode_$v.app" ]; then
@@ -214,7 +214,7 @@ jobs:
       - name: Build Package
         run: |
           cd main
-          sed -i '' "s/^TARGET.*$/TARGET := iphone:clang:${{ steps.sdk.outputs.version }}:${{ inputs.target_version || '15.0' }}/" Makefile
+          sed -i '' "s/^TARGET.*$/TARGET := iphone:clang:${{ steps.ios_sdk.outputs.version }}:${{ inputs.target_version || '15.0' }}/" Makefile
           ./build.sh --${{ matrix.deploy_format }}
         env:
           THEOS: ${{ github.workspace }}/theos
